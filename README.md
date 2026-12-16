@@ -1,76 +1,40 @@
-# Good Learning
+# Good Learning (V2.0)
 
-一个用于 AI agent 的学习与备考 skill：根据考纲、教材、真题和可用时间建立知识清单、备考计划与每日课程，再依据真实作答整理错题并调整后续安排
+一个面向深度学习与零遗漏备考的 AI agent skill：根据考纲、教材、课件、真题和可用时间建立**全量零遗漏**知识清单、**有逻辑主线且预留考前缓冲期**的备考计划，并以**对话脉络导览 + 精美自包含 HTML 课程（KaTeX 真公式 + 图解微交互）+ 课后费曼问答与无乱码 HTML 思维导图**完成每日闭环学习。
 
-## 能做什么
+## 核心能力（V2.0 升级）
 
-- 分别制作知识清单和备考计划，保留知识点编号、验收标准及来源
-- 按零基础或复习模式生成自成体系的每日课程，包括例题、变式、混合练习与逐步答案
-- 根据用户的实际作答制作错题本；演示错误会标为模拟，不计入真实掌握状态
-- 为当日复盘绘制 SVG 思维导图，可选生成 PNG 预览
-- 通过 XeLaTeX 或 LuaLaTeX 编译课程、清单、计划和错题本 PDF；科目目录存放知识清单和备考计划 PDF，每日课程按日期独立成夹；各文件夹顶层只放最终 PDF，Markdown、`.tex` 和其他源文件放在对应的 `源文件` 子目录
+- **全量防漏审计**：逐章逐页清点课件与考纲知识点，绝不因“次要”擅自删减考点，所有出处标注可核对位置。
+- **逻辑主线 + 提前收官**：按学科内在因果故事线推进，支持预留考前自由查缺补漏缓冲期（适配 NotebookLM 等笔记工具），并根据可用时间弹性安排每日容量。
+- **每日教学交付精美 HTML**：使用 [HTML 课程设计规范](references/html-course-design.md)，内置 KaTeX 渲染标准 LaTeX、带上下文解说的 SVG/轻交互组件与 `<details>` 可折叠解析；档案文件（`知识清单.md`、`备考计划.md`、`错题本.md`、`学习记录.md`）保留 Markdown，兼顾阅读体验与外部工具导入。
+- **无乱码 HTML 思维导图**：通过 [总结图渲染器](scripts/render_summary_map.py) 生成支持真 LaTeX 公式、顶部逻辑脉络条、动态分支数量与自动换行连线的交互式 HTML 思维导图（同时向后兼容 `--svg` / `--png` 导出）。
 
-## 输出目录
+## 输出目录结构
 
 ```text
 科目或比赛/
-├── 知识清单.pdf
-├── 备考计划.pdf
-├── 源文件/
+├── 知识清单.md          # 全量零遗漏清单（含出处页码、前置图与真实掌握状态）
+├── 备考计划.md          # 逻辑主线与逐日可执行安排（含考前留白缓冲期）
+├── 错题本.md            # 真实作答错题、错因归类与变式复做题
 └── 每日学习/
     └── D001-YYYY-MM-DD/
-        ├── D001-紧凑排版型.pdf
-        ├── D001-宽松排版型.pdf
-        └── 源文件/  课程文本、LaTeX、配置与当日学习记录
+        ├── D001-课程.html            # 当日深度 HTML 课程（KaTeX + 图解 + 折叠解析）
+        ├── 学习记录.md               # 真实批改、答疑与费曼互动记录
+        ├── D001-总结思维导图.json     # 导图源配置
+        └── D001-总结思维导图.html     # 批改后生成的无乱码交互式思维导图
 ```
 
-后续课程按真实学习进度逐日建立，用户提交作答或错题后更新对应日期的记录，并调整尚未完成的学习任务
-
-## 安装
-
-以codex为示例：把仓库克隆或复制为 Codex skills 目录下的 `good-learning` 文件夹，重启 Codex 或重新加载 skills 后即可使用
+## 渲染总结思维导图示例
 
 ```text
-~/.codex/skills/good-learning/SKILL.md
+python scripts/render_summary_map.py examples/summary-map.json summary-map.html
 ```
 
-示例请求：
+- 默认输出自包含 HTML（内置 KaTeX CDN 渲染 LaTeX 公式、顶部逻辑脉络条、一键高亮错题避坑、打印友好）。
+- 如需兼容旧版静态图导出，可传 `.svg` 输出路径或附加 `--svg` / `--png`（注：Pillow PNG 路径不解析 LaTeX）。
 
-```text
-我准备参加一项数学竞赛，每天能学三小时，请帮我制定知识清单和备考计划
-我是零基础，开始今天的学习
-这里是我的作答，请核对并制作错题本
-根据今天的知识和错题绘制总结思维导图
-```
+具体工作流程见 [SKILL.md](SKILL.md)，设计与资料检索规则见 [references](references)。
 
-## 运行环境
+## 内容边界与许可证
 
-- Python 3.10 或更新版本
-- PDF：XeLaTeX 或 LuaLaTeX，以及 `ctex`、`amsmath`、`tikz` 等常用 LaTeX 宏包
-- 总结图 PNG：Pillow，使用 `pip install -r requirements.txt` 安装
-- 总结图 SVG：只需 Python 标准库
-- 生成 PNG 时需提供中文字体；脚本可自动查找常见字体，也可用 `--font` 和 `--bold-font` 指定
-
-## 脚本
-
-```text
-scripts/render_study_pdf.py      常用 Markdown → LaTeX
-scripts/compile_study_pdf.py     LaTeX → PDF
-scripts/render_summary_map.py    JSON → SVG，可选 PNG
-```
-
-总结图输入为 JSON，包含 `eyebrow`、`title`、`subtitle`、`status`、`description`、`core_label`、`core_title`、`core_subtitle`、`core_foot`、`workload`、`error_count`、`legend`、`note_legend`、`footer`，以及 4—6 个 `branches`；每个分支填写 `side`、`category`、`title`、`rule`、`detail`，如有错题再填写 `error.number`、`error.label`、`error.mistake`、`error.fix`；无错题时填写 `check` 与 `check_fix`
-
-```text
-python scripts/render_summary_map.py examples/summary-map.json summary.svg --png summary.png
-```
-
-具体工作流程见 [SKILL.md](SKILL.md)，设计与资料检索规则见 [references](references)
-
-## 内容边界
-
-仓库只包含 skill 指令和生成脚本，不包含教材、历年试卷、用户作答或生成的个人学习文件；使用资料时请核对来源与授权
-
-## 许可证
-
-[MIT](LICENSE)
+仓库只包含 skill 指令和生成脚本，不包含教材、课件、历年试卷或用户个人学习文件；使用资料时请核对来源与授权。许可证：[MIT](LICENSE)。

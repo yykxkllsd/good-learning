@@ -1,10 +1,13 @@
-"""Render a concise, editable daily review mind map as SVG."""
+"""Render a daily review mind map as a self-contained KaTeX HTML page (default),
+with backward-compatible optional SVG/PNG export.
+"""
 
 from __future__ import annotations
 
 import argparse
-import json
+import html
 import os
+import json
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -14,18 +17,652 @@ CARD_W = 596
 CARD_H = 252
 ROWS = {3: [196, 494, 792], 2: [270, 718], 1: [494]}
 PALETTE = [
-    ("#607D6B", "#E7EFE9"),
-    ("#6D8794", "#E8F0F3"),
-    ("#A17C60", "#F4EDE5"),
-    ("#8D7793", "#F0EAF1"),
-    ("#A57976", "#F3E9E7"),
-    ("#748C78", "#E9F0E9"),
+    ("#0F5C6E", "#E6F1F3"),
+    ("#2F6F5E", "#EAF4F0"),
+    ("#9B6B43", "#F6EEE6"),
+    ("#5B5F8D", "#ECEDF5"),
+    ("#A05A5A", "#F6EBEB"),
+    ("#4E6E5D", "#EBF2ED"),
 ]
 
 
 def category_colors(data: dict) -> dict[str, tuple[str, str]]:
-    categories = list(dict.fromkeys(item["category"] for item in data["branches"]))
-    return {name: PALETTE[i] for i, name in enumerate(categories)}
+    categories = list(dict.fromkeys(str(item.get("category", "模块")) for item in data["branches"]))
+    return {name: PALETTE[i % len(PALETTE)] for i, name in enumerate(categories)}
+
+
+def esc_html(value: object) -> str:
+    """Escape HTML special chars while keeping LaTeX markers ($, \\, ^, _) intact."""
+    return html.escape(str(value or ""), quote=True)
+
+
+def split_sides(branches: list[dict]) -> tuple[list[dict], list[dict]]:
+    left = [b for b in branches if b.get("side") == "left"]
+    right = [b for b in branches if b.get("side") == "right"]
+    unassigned = [b for b in branches if b.get("side") not in ("left", "right")]
+    for item in unassigned:
+        if len(left) <= len(right):
+            left.append(item)
+        else:
+            right.append(item)
+    if not left and len(right) > 1:
+        half = len(right) // 2
+        left, right = right[:half], right[half:]
+    elif not right and len(left) > 1:
+        half = (len(left) + 1) // 2
+        left, right = left[:half], left[half:]
+    return left, right
+
+
+def render_storyline(storyline: object) -> str:
+    if not storyline:
+        return ""
+    if isinstance(storyline, str):
+        steps = [s.strip() for s in storyline.split("→") if s.strip()]
+        if not steps:
+            steps = [storyline]
+    elif isinstance(storyline, list):
+        steps = [str(s).strip() for s in storyline if str(s).strip()]
+    else:
+        return ""
+    if not steps:
+        return ""
+
+    parts: list[str] = []
+    for idx, step in enumerate(steps):
+        parts.append(
+            f'<div class="story-step"><span class="story-idx">{idx + 1:02d}</span>'
+            f'<span class="story-text">{esc_html(step)}</span></div>'
+        )
+        if idx < len(steps) - 1:
+            parts.append('<span class="story-arrow" aria-hidden="true">→</span>')
+    return (
+        '<section class="storyline-bar" aria-label="今日知识逻辑脉络">'
+        '<span class="story-badge">逻辑主线</span>'
+        f'<div class="story-track">{"".join(parts)}</div>'
+        '</section>'
+    )
+
+
+def render_html_card(item: dict, index: int, accent: str, tint: str) -> str:
+    error = item.get("error")
+    has_error = bool(error)
+    category = str(item.get("category", "模块"))
+    title = item.get("title", "")
+    rule = item.get("rule", "")
+    detail = item.get("detail", "")
+
+    if has_error:
+        err_label = esc_html(error.get("label", "错题"))
+        err_num = error.get("number")
+        num_str = f" {int(err_num):02d}" if isinstance(err_num, (int, float)) else (f" {esc_html(err_num)}" if err_num else "")
+        badge_text = f"{err_label}{num_str}"
+        note_text = esc_html(error.get("mistake", ""))
+        fix_text = esc_html(error.get("fix", ""))
+        footer_cls = "card-footer is-error"
+    else:
+        badge_text = "方法自检"
+        note_text = esc_html(item.get("check", ""))
+        fix_text = esc_html(item.get("check_fix", ""))
+        footer_cls = "card-footer is-check"
+
+    return (
+        f'<article class="branch-card" data-category="{esc_html(category)}" '
+        f'data-has-error="{"true" if has_error else "false"}" '
+        f'style="--accent: {accent}; --tint: {tint};">'
+        '<div class="card-top">'
+        f'<span class="card-index">{index:02d}</span>'
+        f'<span class="card-cat">{esc_html(category)}</span>'
+        '</div>'
+        f'<h2 class="card-title">{esc_html(title)}</h2>'
+        f'<div class="card-rule">{esc_html(rule)}</div>'
+        f'<div class="card-detail">{esc_html(detail)}</div>'
+        f'<div class="{footer_cls}">'
+        '<div class="footer-head">'
+        '<span class="dot" aria-hidden="true"></span>'
+        f'<span class="footer-label">{badge_text}</span>'
+        f'<span class="footer-note">{note_text}</span>'
+        '</div>'
+        f'<div class="footer-fix">{fix_text}</div>'
+        '</div>'
+        '</article>'
+    )
+
+
+def make_html(data: dict) -> str:
+    branches = data.get("branches", [])
+    if not branches:
+        raise ValueError("branches must contain at least 1 item")
+    colors = category_colors(data)
+    left, right = split_sides(branches)
+    error_count = sum(1 for b in branches if b.get("error"))
+
+    left_html = "\n".join(
+        render_html_card(item, i + 1, *colors[str(item.get("category", "模块"))])
+        for i, item in enumerate(left)
+    )
+    right_html = "\n".join(
+        render_html_card(item, len(left) + i + 1, *colors[str(item.get("category", "模块"))])
+        for i, item in enumerate(right)
+    )
+    storyline_html = render_storyline(data.get("storyline"))
+
+    title = esc_html(data.get("title", "每日总结思维导图"))
+    eyebrow = esc_html(data.get("eyebrow", "GOOD LEARNING · REVIEW MAP"))
+    subtitle = esc_html(data.get("subtitle", ""))
+    status = esc_html(data.get("status", ""))
+    core_label = esc_html(data.get("core_label", "核心主线"))
+    core_title = esc_html(data.get("core_title", ""))
+    core_subtitle = esc_html(data.get("core_subtitle", ""))
+    workload = esc_html(data.get("workload", ""))
+    core_foot = esc_html(data.get("core_foot", ""))
+    legend = esc_html(data.get("legend", ""))
+    note_legend = esc_html(data.get("note_legend", ""))
+    footer = esc_html(data.get("footer", ""))
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{title}</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+  <style>
+    :root {{
+      --bg: #FAF9F5;
+      --surface: #FFFFFF;
+      --ink: #1F2933;
+      --muted: #52606D;
+      --line: #DDE3DC;
+      --primary: #0F5C6E;
+      --core-bg: #1F3439;
+      --error: #B85D19;
+      --error-bg: #FDF3EC;
+      --check: #2F6F5E;
+      --check-bg: #EFF7F3;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      padding: 28px 24px 42px;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+      line-height: 1.65;
+    }}
+    .page {{
+      max-width: 1480px;
+      margin: 0 auto;
+    }}
+    .offline-banner {{
+      display: none;
+      margin-bottom: 14px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: #FFF7E6;
+      border: 1px solid #F2D29B;
+      color: #8A5300;
+      font-size: 13px;
+    }}
+    .header {{
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 16px;
+      padding-bottom: 18px;
+      border-bottom: 1.5px solid var(--line);
+    }}
+    .eyebrow {{
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 1.6px;
+      text-transform: uppercase;
+      color: var(--primary);
+      margin-bottom: 6px;
+    }}
+    h1.main-title {{
+      margin: 0;
+      font-size: clamp(24px, 3vw, 34px);
+      line-height: 1.25;
+      color: var(--ink);
+    }}
+    .subtitle {{
+      margin: 6px 0 0;
+      color: var(--muted);
+      font-size: 15px;
+    }}
+    .header-actions {{
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 10px;
+    }}
+    .status-pill {{
+      background: #F4EAE2;
+      color: #87471C;
+      padding: 7px 15px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 700;
+    }}
+    .toolbar {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }}
+    .btn {{
+      border: 1px solid var(--line);
+      background: var(--surface);
+      color: var(--ink);
+      padding: 6px 13px;
+      border-radius: 9px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all .15s ease;
+    }}
+    .btn:hover {{ border-color: var(--primary); color: var(--primary); }}
+    .btn.active {{
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #FFFFFF;
+    }}
+    .storyline-bar {{
+      margin-top: 18px;
+      padding: 13px 16px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      box-shadow: 0 4px 14px rgba(15, 92, 110, 0.04);
+    }}
+    .story-badge {{
+      background: #E6F1F3;
+      color: var(--primary);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }}
+    .story-track {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      flex: 1;
+    }}
+    .story-step {{
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: #F7F8F6;
+      border: 1px solid #E5E9E4;
+      padding: 4px 10px;
+      border-radius: 8px;
+      font-size: 13.5px;
+    }}
+    .story-idx {{
+      font-weight: 700;
+      color: var(--primary);
+      font-size: 12px;
+    }}
+    .story-arrow {{
+      color: #8A9891;
+      font-weight: 700;
+    }}
+    .map-stage {{
+      position: relative;
+      margin-top: 24px;
+      display: grid;
+      grid-template-columns: minmax(290px, 1fr) minmax(260px, 320px) minmax(290px, 1fr);
+      gap: 36px;
+      align-items: center;
+    }}
+    svg.connectors {{
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 0;
+    }}
+    .col {{
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      position: relative;
+      z-index: 1;
+    }}
+    .center-col {{
+      position: relative;
+      z-index: 1;
+      display: flex;
+      justify-content: center;
+    }}
+    .core-card {{
+      width: 100%;
+      background: linear-gradient(155deg, #213A40 0%, #172A2E 100%);
+      color: #FFFFFF;
+      border-radius: 22px;
+      padding: 26px 22px;
+      text-align: center;
+      box-shadow: 0 18px 40px rgba(23, 42, 46, 0.18);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }}
+    .core-label {{
+      font-size: 12px;
+      letter-spacing: 1.5px;
+      font-weight: 700;
+      color: #9EC7CF;
+      text-transform: uppercase;
+    }}
+    .core-title {{
+      margin: 10px 0 6px;
+      font-size: 26px;
+      line-height: 1.3;
+      font-weight: 700;
+    }}
+    .core-subtitle {{
+      font-size: 14.5px;
+      color: #D7E5E7;
+    }}
+    .core-divider {{
+      height: 1px;
+      background: rgba(255, 255, 255, 0.18);
+      margin: 16px auto;
+      width: 82%;
+    }}
+    .core-workload {{
+      font-size: 15px;
+      font-weight: 700;
+      color: #FFFFFF;
+    }}
+    .core-foot {{
+      margin-top: 6px;
+      font-size: 13px;
+      color: #B4CCD0;
+    }}
+    .branch-card {{
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-left: 5px solid var(--accent);
+      border-radius: 16px;
+      padding: 16px 18px;
+      box-shadow: 0 8px 22px rgba(31, 41, 51, 0.05);
+      transition: transform .15s ease, opacity .15s ease;
+    }}
+    .branch-card.is-dimmed {{
+      opacity: 0.34;
+    }}
+    .card-top {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 6px;
+      gap: 8px;
+    }}
+    .card-index {{
+      font-size: 12.5px;
+      font-weight: 700;
+      color: #82908A;
+    }}
+    .card-cat {{
+      background: var(--tint);
+      color: var(--accent);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 3px 10px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }}
+    h2.card-title {{
+      margin: 0 0 8px;
+      font-size: 18px;
+      line-height: 1.35;
+      color: var(--ink);
+    }}
+    .card-rule {{
+      font-size: 14.5px;
+      font-weight: 600;
+      color: #24333C;
+      margin-bottom: 5px;
+      overflow-wrap: anywhere;
+    }}
+    .card-detail {{
+      font-size: 13.5px;
+      color: var(--muted);
+      margin-bottom: 12px;
+      overflow-wrap: anywhere;
+    }}
+    .card-footer {{
+      border-radius: 11px;
+      padding: 10px 12px;
+      font-size: 13px;
+      overflow-wrap: anywhere;
+    }}
+    .card-footer.is-error {{
+      background: var(--error-bg);
+      border: 1px solid #F1D3BE;
+    }}
+    .card-footer.is-check {{
+      background: var(--check-bg);
+      border: 1px solid #CBE3D8;
+    }}
+    .footer-head {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 7px;
+      margin-bottom: 4px;
+    }}
+    .dot {{
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      align-self: center;
+    }}
+    .is-error .dot {{ background: var(--error); }}
+    .is-check .dot {{ background: var(--check); }}
+    .footer-label {{
+      font-weight: 700;
+      white-space: nowrap;
+    }}
+    .is-error .footer-label {{ color: var(--error); }}
+    .is-check .footer-label {{ color: var(--check); }}
+    .footer-note {{ color: #47535D; }}
+    .footer-fix {{
+      font-weight: 600;
+      color: #273D35;
+    }}
+    .is-error .footer-fix {{ color: #7C3D12; }}
+    .page-footer {{
+      margin-top: 24px;
+      padding-top: 14px;
+      border-top: 1.5px solid var(--line);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 13.5px;
+      color: var(--muted);
+    }}
+    .page-footer strong {{ color: var(--ink); }}
+    .katex {{ font-size: 1.03em; }}
+
+    @media (max-width: 1060px) {{
+      .map-stage {{
+        grid-template-columns: 1fr;
+        gap: 18px;
+      }}
+      .center-col {{ order: -1; }}
+      svg.connectors {{ display: none; }}
+    }}
+    @media print {{
+      body {{ background: #FFFFFF; padding: 10px; }}
+      .toolbar {{ display: none; }}
+      .branch-card {{ break-inside: avoid; box-shadow: none; }}
+    }}
+  </style>
+</head>
+<body>
+  <div class="page">
+    <div class="offline-banner" id="offlineBanner">
+      当前似乎处于离线状态，KaTeX 公式引擎未加载，公式暂以原始 LaTeX 源码显示；联网后刷新页面即可完整渲染。
+    </div>
+
+    <header class="header">
+      <div>
+        <div class="eyebrow">{eyebrow}</div>
+        <h1 class="main-title">{title}</h1>
+        <p class="subtitle">{subtitle}</p>
+      </div>
+      <div class="header-actions">
+        <div class="status-pill">{status}</div>
+        <div class="toolbar">
+          <button class="btn active" id="btnAll" type="button">全部知识分支 ({len(branches)})</button>
+          <button class="btn" id="btnErr" type="button">仅突出错题与避坑 ({error_count})</button>
+          <button class="btn" id="btnPrint" type="button">打印 / 存为 PDF</button>
+        </div>
+      </div>
+    </header>
+
+    {storyline_html}
+
+    <main class="map-stage" id="mapStage">
+      <svg class="connectors" id="connectors" aria-hidden="true"></svg>
+      <section class="col" id="leftCol" aria-label="左侧知识分支">
+        {left_html}
+      </section>
+      <section class="center-col" aria-label="核心主题">
+        <div class="core-card" id="coreCard">
+          <div class="core-label">{core_label}</div>
+          <div class="core-title">{core_title}</div>
+          <div class="core-subtitle">{core_subtitle}</div>
+          <div class="core-divider"></div>
+          <div class="core-workload">{workload}</div>
+          <div class="core-foot">{core_foot}</div>
+        </div>
+      </section>
+      <section class="col" id="rightCol" aria-label="右侧知识分支">
+        {right_html}
+      </section>
+    </main>
+
+    <footer class="page-footer">
+      <div><strong>{legend}</strong> · {note_legend}</div>
+      <div>{footer}</div>
+    </footer>
+  </div>
+
+  <script>
+    function drawConnectors() {{
+      const stage = document.getElementById('mapStage');
+      const svg = document.getElementById('connectors');
+      const core = document.getElementById('coreCard');
+      if (!stage || !svg || !core) return;
+      if (window.innerWidth <= 1060) {{
+        svg.innerHTML = '';
+        return;
+      }}
+      const sRect = stage.getBoundingClientRect();
+      const cRect = core.getBoundingClientRect();
+      svg.setAttribute('viewBox', `0 0 ${{sRect.width}} ${{sRect.height}}`);
+      svg.innerHTML = '';
+
+      function connectColumn(colId, isLeft) {{
+        const cards = Array.from(document.querySelectorAll(`#${{colId}} .branch-card`));
+        const total = cards.length || 1;
+        cards.forEach((card, idx) => {{
+          const r = card.getBoundingClientRect();
+          const accent = getComputedStyle(card).getPropertyValue('--accent').trim() || '#0F5C6E';
+          const dimmed = card.classList.contains('is-dimmed');
+          const ratio = total === 1 ? 0.5 : 0.22 + (0.56 * idx) / (total - 1);
+          const sx = (isLeft ? cRect.left : cRect.right) - sRect.left;
+          const sy = (cRect.top + cRect.height * ratio) - sRect.top;
+          const tx = (isLeft ? r.right : r.left) - sRect.left;
+          const ty = (r.top + r.height / 2) - sRect.top;
+          const dx = (tx - sx) * 0.52;
+
+          const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+          path.setAttribute('d', `M ${{sx}} ${{sy}} C ${{sx + dx}} ${{sy}}, ${{tx - dx}} ${{ty}}, ${{tx}} ${{ty}}`);
+          path.setAttribute('fill', 'none');
+          path.setAttribute('stroke', accent);
+          path.setAttribute('stroke-width', '2.8');
+          path.setAttribute('stroke-linecap', 'round');
+          path.setAttribute('opacity', dimmed ? '0.18' : '0.72');
+          svg.appendChild(path);
+
+          const dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+          dot.setAttribute('cx', tx);
+          dot.setAttribute('cy', ty);
+          dot.setAttribute('r', '4.5');
+          dot.setAttribute('fill', accent);
+          dot.setAttribute('opacity', dimmed ? '0.2' : '0.9');
+          svg.appendChild(dot);
+        }});
+      }}
+      connectColumn('leftCol', true);
+      connectColumn('rightCol', false);
+    }}
+
+    function initPage() {{
+      if (typeof renderMathInElement === 'function') {{
+        renderMathInElement(document.body, {{
+          delimiters: [
+            {{left: '$$', right: '$$', display: true}},
+            {{left: '\\\\[', right: '\\\\]', display: true}},
+            {{left: '$', right: '$', display: false}},
+            {{left: '\\\\(', right: '\\\\)', display: false}}
+          ],
+          throwOnError: false
+        }});
+      }} else {{
+        const banner = document.getElementById('offlineBanner');
+        if (banner) banner.style.display = 'block';
+      }}
+
+      const btnAll = document.getElementById('btnAll');
+      const btnErr = document.getElementById('btnErr');
+      const btnPrint = document.getElementById('btnPrint');
+      const cards = document.querySelectorAll('.branch-card');
+
+      btnAll.addEventListener('click', () => {{
+        btnAll.classList.add('active');
+        btnErr.classList.remove('active');
+        cards.forEach(c => c.classList.remove('is-dimmed'));
+        requestAnimationFrame(drawConnectors);
+      }});
+      btnErr.addEventListener('click', () => {{
+        btnErr.classList.add('active');
+        btnAll.classList.remove('active');
+        cards.forEach(c => {{
+          if (c.dataset.hasError !== 'true') c.classList.add('is-dimmed');
+          else c.classList.remove('is-dimmed');
+        }});
+        requestAnimationFrame(drawConnectors);
+      }});
+      btnPrint.addEventListener('click', () => window.print());
+
+      requestAnimationFrame(() => {{
+        drawConnectors();
+        setTimeout(drawConnectors, 250);
+      }});
+      window.addEventListener('resize', drawConnectors);
+    }}
+
+    window.addEventListener('load', initPage);
+  </script>
+</body>
+</html>
+"""
 
 
 def safe(value: object) -> str:
@@ -67,11 +704,11 @@ def card(item: dict, x: int, y: int, index: int,
 def make_svg(data: dict) -> str:
     branches = data["branches"]
     if not 4 <= len(branches) <= 6:
-        raise ValueError("Use 4 to 6 main branches")
+        raise ValueError("SVG legacy mode supports 4 to 6 main branches; use .html output for dynamic branch counts")
     sides = {side: [item for item in branches if item["side"] == side] for side in ("left", "right")}
     if any(len(items) not in ROWS for items in sides.values()):
-        raise ValueError("Each side must contain 1 to 3 branches")
-    if sum(1 for item in branches if item.get("error")) != data["error_count"]:
+        raise ValueError("Each side must contain 1 to 3 branches in SVG legacy mode")
+    if sum(1 for item in branches if item.get("error")) != data.get("error_count", sum(1 for item in branches if item.get("error"))):
         raise ValueError("error_count does not match branch data")
     colors = category_colors(data)
 
@@ -111,11 +748,10 @@ def make_svg(data: dict) -> str:
            text(76, 76, data["eyebrow"], "eyebrow"),
            text(76, 137, data["title"], "main-title"),
            text(78, 170, data["subtitle"], "subtitle"),
-           f'<rect x="1553" y="87" width="414" height="45" rx="22.5" fill="#F3E7DF"/>',
+           '<rect x="1553" y="87" width="414" height="45" rx="22.5" fill="#F3E7DF"/>',
            text(1581, 117, data["status"], "status"),
            '<line x1="76" y1="183" x2="1972" y2="183" stroke="#D8DFD7" stroke-width="1.5"/>']
 
-    # Connections stay behind the topic nodes
     for side in ("left", "right"):
         items = sides[side]
         for j, (item, y) in enumerate(zip(items, ROWS[len(items)])):
@@ -132,7 +768,6 @@ def make_svg(data: dict) -> str:
             out.append(f'<path d="{path}" fill="none" stroke="{accent}" stroke-width="3.4" stroke-linecap="round" opacity=".8"/>')
             out.append(f'<circle cx="{target_x}" cy="{target_y}" r="5.5" fill="{accent}"/>')
 
-    # Center concept: dark anchor for the six branches
     out.extend([
         '<rect x="772" y="473" width="504" height="314" rx="34" fill="#293A30" filter="url(#soft-shadow)"/>',
         '<circle cx="1024" cy="509" r="4" fill="#91B49B"/>',
@@ -153,7 +788,7 @@ def make_svg(data: dict) -> str:
         '<line x1="76" y1="1095" x2="1972" y2="1095" stroke="#D8DFD7" stroke-width="1.5"/>',
         text(76, 1130, data["legend"], "footer-strong"),
         text(488, 1130, data["note_legend"], "footer"),
-        text(1972, 1130, data["footer"], "footer" ).replace('x="1972"', 'x="1972" text-anchor="end"'),
+        text(1972, 1130, data["footer"], "footer").replace('x="1972"', 'x="1972" text-anchor="end"'),
         '</svg>',
     ])
     return "\n".join(out) + "\n"
@@ -219,7 +854,7 @@ def make_png(data: dict, output: Path, regular_font: Path | None,
                               box[2]*scale, (box[3]+offset)*scale),
                              radius*scale, fill=(55, 79, 61, 22))
         image.paste(Image.alpha_composite(image.convert("RGBA"),
-                                         layer.filter(ImageFilter.GaussianBlur(10*scale))).convert("RGB"))
+                                          layer.filter(ImageFilter.GaussianBlur(10*scale))).convert("RGB"))
 
     def curve(p0: tuple[float, float], p1: tuple[float, float],
               p2: tuple[float, float], p3: tuple[float, float], color: str) -> None:
@@ -232,7 +867,6 @@ def make_png(data: dict, output: Path, regular_font: Path | None,
             points.append((x, y))
         line(points, color, 4)
 
-    # Header and a quiet halo around the central concept
     circle(1024, 630, 297, "#EDEFE9")
     write(76, 53, data["eyebrow"], 17, "#65746B", True)
     write(76, 92, data["title"], 50, "#27332D", True)
@@ -256,7 +890,6 @@ def make_png(data: dict, output: Path, regular_font: Path | None,
                 curve((1276, sy), (1344, sy), (1322, ty), (1378, ty), color)
                 circle(1378, ty, 5.5, color)
 
-    # Center
     shadow((772, 473, 1276, 787), 34)
     rect((772, 473, 1276, 787), 34, "#293A30")
     circle(1024, 509, 4, "#91B49B")
@@ -267,7 +900,6 @@ def make_png(data: dict, output: Path, regular_font: Path | None,
     write(1024, 705, data["workload"], 23, "#FFFFFF", True, "mt")
     write(1024, 745, data["core_foot"], 18, "#C0CFC2", False, "mt")
 
-    # Topic cards and their attached review points
     for side, x in (("left", 74), ("right", 1378)):
         items = sides[side]
         for j, (item, y) in enumerate(zip(items, ROWS[len(items)])):
@@ -302,17 +934,32 @@ def make_png(data: dict, output: Path, regular_font: Path | None,
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Render daily review mind map (HTML + KaTeX by default, optional SVG/PNG).")
     parser.add_argument("source", type=Path)
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--png", type=Path)
+    parser.add_argument("output", type=Path, help="Output file (.html recommended; .svg triggers legacy SVG export)")
+    parser.add_argument("--svg", type=Path, help="Optional extra legacy SVG output path")
+    parser.add_argument("--png", type=Path, help="Optional PNG output path (no LaTeX engine)")
     parser.add_argument("--font", type=Path)
     parser.add_argument("--bold-font", type=Path)
     args = parser.parse_args()
+
     data = json.loads(args.source.read_text(encoding="utf-8"))
-    svg = make_svg(data)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(svg, encoding="utf-8")
+    out_suffix = args.output.suffix.lower()
+
+    if out_suffix == ".svg":
+        svg = make_svg(data)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(svg, encoding="utf-8")
+    else:
+        html_doc = make_html(data)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(html_doc, encoding="utf-8")
+
+    if args.svg:
+        svg = make_svg(data)
+        args.svg.parent.mkdir(parents=True, exist_ok=True)
+        args.svg.write_text(svg, encoding="utf-8")
+
     if args.png:
         make_png(data, args.png, args.font, args.bold_font)
 
